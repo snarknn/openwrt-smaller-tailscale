@@ -3,56 +3,133 @@
 # Exit on error
 set -e
 
-RELEASE_INFO_FILE=""
-DOWNLOAD_FILE=""
-BACKUP_DIR=""
+KEEP_FILE=/lib/upgrade/keep.d/openwrt-smaller-tailscale
+STATE=/etc/config/tailscaled.state
+INIT=/etc/init.d/tailscale
+BIN=/usr/bin/tailscale.combined
+PRESERVE=1
+ROLLBACK=0
+WORK=""
 
-cleanup() {
-    if [ -n "$RELEASE_INFO_FILE" ] && [ -f "$RELEASE_INFO_FILE" ]; then
-        rm -f "$RELEASE_INFO_FILE"
-    fi
-    if [ -n "$DOWNLOAD_FILE" ] && [ -f "$DOWNLOAD_FILE" ]; then
-        rm -f "$DOWNLOAD_FILE"
-    fi
-    if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
-        rm -rf "$BACKUP_DIR"
-    fi
+keep_paths() {
+    printf '%s\n' "$BIN" /usr/bin/tailscale /usr/bin/tailscaled "$INIT" \
+        /etc/rc.d/S99tailscale /etc/rc.d/K1tailscale "$STATE" /etc/tailscale "$KEEP_FILE"
 }
-trap cleanup EXIT
 
-# Ensure latest release JSON is available locally
-ensure_release_info() {
-    if [ -n "$RELEASE_INFO_FILE" ] && [ -f "$RELEASE_INFO_FILE" ]; then
-        return 0
+check_layout() {
+    local name
+    [ -x "$BIN" ] && [ -x "$INIT" ] && [ -s "$STATE" ] || {
+        echo "Missing combined binary, service or persistent identity" >&2
+        return 1
+    }
+    for name in /usr/bin/tailscale /usr/bin/tailscaled; do
+        [ "$(readlink -f "$name")" = "$BIN" ] || {
+            echo "Unexpected link: $name" >&2
+            return 1
+        }
+    done
+    for name in /etc/rc.d/S99tailscale /etc/rc.d/K1tailscale; do
+        [ -L "$name" ] && [ "$(readlink -f "$name")" = "$INIT" ] || {
+            echo "Missing autostart link: $name" >&2
+            return 1
+        }
+    done
+}
+
+check_keep() {
+    local list path
+    check_layout || return 1
+    [ -f "$KEEP_FILE" ] && [ "$(cat "$KEEP_FILE")" = "$(keep_paths)" ] || {
+        echo "Missing or outdated $KEEP_FILE" >&2
+        return 1
+    }
+    list=$(sysupgrade -l) || return 1
+    for path in $(keep_paths); do
+        [ "$path" = /etc/tailscale ] && continue
+        printf '%s\n' "$list" | grep -Fxq "$path" || {
+            echo "Not in sysupgrade backup: $path" >&2
+            return 1
+        }
+    done
+    if [ -d /etc/tailscale ]; then
+        find /etc/tailscale \( -type f -o -type l \) | while IFS= read -r path; do
+            printf '%s\n' "$list" | grep -Fxq "$path" || {
+                echo "Not in sysupgrade backup: $path" >&2
+                exit 1
+            }
+        done || return 1
     fi
-
-    local api_url="https://api.github.com/repos/snarknn/openwrt-smaller-tailscale/releases/latest"
-    RELEASE_INFO_FILE=$(mktemp /tmp/tailscale_release.XXXXXX)
-    if ! curl -fsSL --retry 3 --connect-timeout 15 \
-        -H "Accept: application/vnd.github.v3+json" \
-        -o "$RELEASE_INFO_FILE" "$api_url"; then
-        echo "Error: Failed to get release info from GitHub" >&2
-        rm -f "$RELEASE_INFO_FILE"
-        RELEASE_INFO_FILE=""
+    if [ ! -c /dev/net/tun ]; then
+        echo "No TUN support detected" >&2
         return 1
     fi
+    echo "Tailscale files present in sysupgrade -l"
 }
+
+enable_keep() {
+    local tmp
+    check_layout
+    mkdir -p /lib/upgrade/keep.d
+    if [ ! -f "$KEEP_FILE" ] || [ "$(cat "$KEEP_FILE")" != "$(keep_paths)" ]; then
+        tmp=$(mktemp "$KEEP_FILE.XXXXXX")
+        keep_paths > "$tmp"
+        chmod 644 "$tmp"
+        mv -f "$tmp" "$KEEP_FILE"
+    fi
+    check_keep
+}
+
+check_manifest() {
+    local manifest="$1" pkg
+    [ -s "$manifest" ] || { echo "Missing owut manifest" >&2; return 1; }
+    pkg=$(jsonfilter -i "$manifest" -e '@.manifest["kmod-tun"]' 2>/dev/null) || pkg=""
+    [ -n "$pkg" ] && [ "$pkg" != null ] || {
+        echo "Cannot confirm kmod-tun in target manifest" >&2
+        return 1
+    }
+    if jsonfilter -i "$manifest" -e '@.manifest.tailscale' -e '@.manifest.tailscaled' 2>/dev/null | grep -q .; then
+        echo "Target contains a conflicting Tailscale package" >&2
+        return 1
+    fi
+    echo "Target kmod-tun: $pkg"
+}
+
+rollback() {
+    echo "Restoring previous installation..." >&2
+    "$INIT" stop >/dev/null 2>&1 || true
+    tar -xzf "$WORK/previous.tar.gz" -C / || return 1
+    "$INIT" start || return 1
+    wait_for_daemon || return 1
+}
+
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    if [ "$ROLLBACK" = 1 ]; then
+        rc=1
+        if ! rollback; then
+            echo "Rollback failed. Recovery files retained in $WORK" >&2
+            exit 1
+        fi
+    fi
+    [ -z "$WORK" ] || rm -rf "$WORK"
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
 # Helper to extract data from release JSON via jsonfilter
 json_query() {
     jsonfilter -i "$RELEASE_INFO_FILE" -e "$1" 2>/dev/null
 }
 
-find_asset_url_by_name() {
-    local needle="$1" idx=0 name
-    while true; do
-        name=$(json_query "@.assets[$idx].name") || break
-        [ -z "$name" ] && break
-        if [ "$name" = "$needle" ]; then
-            json_query "@.assets[$idx].browser_download_url"
-            return 0
-        fi
-        idx=$((idx + 1))
+find_asset_by_name() {
+    local needle="$1" name
+    ASSET_INDEX=0
+    while name=$(json_query "@.assets[$ASSET_INDEX].name"); do
+        [ -n "$name" ] || break
+        [ "$name" != "$needle" ] || return 0
+        ASSET_INDEX=$((ASSET_INDEX + 1))
     done
     return 1
 }
@@ -60,60 +137,13 @@ find_asset_url_by_name() {
 # Normalize version string (remove 'v' prefix)
 normalize_version() { echo "${1#v}"; }
 
-get_current_login_server() {
-    local control_url
-    control_url=$(tailscale debug prefs 2>/dev/null | jsonfilter -e '@.ControlURL' 2>/dev/null)
-    [ -n "$control_url" ] || return 1
-    echo "$control_url"
-}
-
-build_tailscale_up_args() {
-    local login_server="$1" advertise_route="$2" args
-    args="--accept-dns=false --netfilter-mode=off"
-    [ -n "$login_server" ] && args="$args --login-server=$login_server"
-    [ -n "$advertise_route" ] && args="$args --advertise-routes=$advertise_route"
-    echo "$args"
-}
-
-get_latest_version() {
-    ensure_release_info || return 1
-    local ver=$(json_query '@.tag_name')
-    ver=$(normalize_version "$ver")
-    [ -z "$ver" ] && echo "Error: Failed to parse version from GitHub response" >&2 && return 1
-    echo "$ver"
-}
-
-get_release_asset_url() {
-    [ -z "$1" ] || [ -z "$2" ] && return 1
-    ensure_release_info || return 1
-
-    local version="$1" arch="$2" target="tailscale_${version}_${arch}.tar.gz" url
-
-    if url=$(find_asset_url_by_name "$target"); then
-        echo "$url"
-        return 0
-    fi
-
-    if [ "$arch" = "arm64" ]; then
-        local fallback="tailscale_${version}_arm.tar.gz"
-        if url=$(find_asset_url_by_name "$fallback"); then
-            echo "Warning: arm64 asset missing, falling back to arm." >&2
-            echo "$url"
-            return 0
-        fi
-    fi
-
-    echo "Error: No compatible package found for $arch" >&2
-    local available=$(json_query '@.assets[*].name')
-    [ -n "$available" ] && printf 'Available assets:%s' "\n$available" >&2
-    return 1
-}
-
-# Check if firewall zone/forwarding exists
 tailscale_zone_exists() {
-    uci show firewall | sed -n 's/^firewall\.\([^=]*\)=zone$/\1/p' | while read z; do
-        [ "$(uci -q get firewall.$z.name)" = "tailscale" ] && return 0
-    done; return 1
+    local z sections
+    sections=$(uci show firewall | sed -n 's/^firewall\.\([^=]*\)=zone$/\1/p')
+    for z in $sections; do
+        [ "$(uci -q get "firewall.$z.name")" = tailscale ] && return 0
+    done
+    return 1
 }
 
 # Check if running on OpenWRT
@@ -122,13 +152,19 @@ if [ ! -f /etc/openwrt_version ]; then
     exit 1
 fi
 
-echo "OpenWRT Smaller Tailscale Installer"
-echo "==================================="
-
-# Report the running OpenWRT version for tracking purposes
-if [ -f /etc/openwrt_version ]; then
-    echo "OpenWRT version: $(cat /etc/openwrt_version)"
-fi
+case "$*" in
+    --enable-sysupgrade) enable_keep; exit 0 ;;
+    --disable-sysupgrade) rm -f "$KEEP_FILE"; exit 0 ;;
+    --check-sysupgrade) check_keep; echo "Target image not checked (supply owut manifest)"; exit 0 ;;
+    --check-sysupgrade\ *)
+        [ "$#" = 2 ] || exit 2
+        check_keep
+        check_manifest "$2"
+        exit 0 ;;
+    --no-preserve) PRESERVE=0 ;;
+    "") ;;
+    *) echo "Usage: sh install.sh [--enable-sysupgrade | --disable-sysupgrade | --check-sysupgrade [manifest.json] | --no-preserve]" >&2; exit 2 ;;
+esac
 
 # Detect the package manager. OpenWRT 25.05+ ships `apk` (Alpine's package
 # manager); older releases use `opkg`. We pick whichever binary is available
@@ -175,7 +211,9 @@ get_arch() {
     case $(uname -m) in
         x86_64) echo "amd64";;
         aarch64|armv8*) echo "arm64";;
-        arm*|armv7*) echo "arm";;
+        armv7*) echo "arm_7";;
+        armv6*) echo "arm_6";;
+        i?86) echo "386";;
         mips) echo "mips";;
         mipsel) echo "mipsle";;
         *) echo "unknown";;
@@ -202,6 +240,10 @@ install_dependencies() {
         fi
     done
 
+    if ! pkg_is_installed kmod-tun && [ ! -c /dev/net/tun ]; then
+        echo "TUN support is required" >&2
+        return 1
+    fi
     if ! command -v curl >/dev/null 2>&1; then
         echo "Error: curl is required to download Tailscale" >&2
         return 1
@@ -218,7 +260,8 @@ configure_network() {
 }
 
 forwarding_rule_exists() {
-    local sections=$(uci show firewall | sed -n 's/^firewall\.\([^=]*\)=forwarding$/\1/p')
+    local fwd sections
+    sections=$(uci show firewall | sed -n 's/^firewall\.\([^=]*\)=forwarding$/\1/p')
     for fwd in $sections; do
         [ "$(uci -q get firewall.$fwd.src 2>/dev/null)" = "$1" ] && \
         [ "$(uci -q get firewall.$fwd.dest 2>/dev/null)" = "$2" ] && return 0
@@ -251,165 +294,143 @@ configure_firewall() {
     uci commit firewall
 }
 
-# Main installation process
-main() {
-    local arch=$(get_arch)
-    if [ "$arch" = "unknown" ]; then
-        echo "Error: Unsupported architecture"
-        exit 1
-    fi
-
-    # Install dependencies
-    install_dependencies
-
-    # Get latest version
-    local version
-    if ! version=$(get_latest_version); then
-        echo "Error: Failed to get latest version"
-        exit 1
-    fi
-    echo "Latest version: $version"
-
-    local asset_url
-    if ! asset_url=$(get_release_asset_url "$version" "$arch"); then
-        echo "Error: Failed to determine download URL for architecture $arch"
-        exit 1
-    fi
-
-    # Check if Tailscale is already installed and get current version
-    local current_version=""
-    local is_upgrade=0
-    if [ -f /usr/bin/tailscale ]; then
-        # Get the first line of version output which contains just the version number
-        current_version=$(/usr/bin/tailscale version 2>/dev/null | head -n1)
-        current_version=$(normalize_version "$current_version")
-        if [ -n "$current_version" ]; then
-            is_upgrade=1
-            echo "Current version: $current_version"
-        else
-            echo "Warning: Could not determine current version"
-        fi
-    fi
-
-    # Resolve login server for upgrades if env var is not set
-    local advertise_route="${TAILSCALE_ADVERTISE_ROUTE:-}"
-    local login_server="${TAILSCALE_LOGIN_SERVER:-}"
-    if [ $is_upgrade -eq 1 ] && [ -z "$login_server" ]; then
-        if ! login_server=$(get_current_login_server); then
-            echo "Error: Failed to detect current login server" >&2
-            exit 1
-        fi
-    fi
-
-    # Normalize both versions for comparison
-    local normalized_new_version=$(normalize_version "$version")
-    local needs_install=1
-    if [ "$current_version" = "$normalized_new_version" ]; then
-        echo "Latest version already installed."
-        # Check if configuration is complete
-        if ! uci show network.tailscale >/dev/null 2>&1 || ! tailscale_zone_exists; then
-            echo "But configuration is incomplete, fixing..."
-            is_upgrade=0  # Treat as first install to complete setup
-            needs_install=0
-        else
-            exit 0
-        fi
-    fi
-
-    if [ $needs_install -eq 1 ]; then
-        echo "Downloading Tailscale ${version} for ${arch}..."
-        DOWNLOAD_FILE="/tmp/tailscale_${version}_${arch}.tar.gz"
-
-        if ! curl -fSL --retry 3 --connect-timeout 15 \
-            -o "$DOWNLOAD_FILE" "$asset_url"; then
-            echo "Error: Failed to download Tailscale" >&2
-            exit 1
-        fi
-
-        # Verify the downloaded file exists and is not empty
-        if [ ! -f "$DOWNLOAD_FILE" ] || [ ! -s "$DOWNLOAD_FILE" ]; then
-            echo "Error: Downloaded file is missing or empty" >&2
-            exit 1
-        fi
-
-        echo "Download completed successfully ($(du -h "$DOWNLOAD_FILE" | cut -f1))"
-
-        # Create backup if upgrading
-        if [ $is_upgrade -eq 1 ]; then
-            echo "Creating backup of current installation..."
-            BACKUP_DIR="/tmp/tailscale_backup_$(date +%s)"
-            mkdir -p "$BACKUP_DIR"
-
-            # Backup binaries and init script
-            [ -f /usr/bin/tailscale ] && cp /usr/bin/tailscale "$BACKUP_DIR/tailscale" 2>/dev/null || true
-            [ -f /usr/bin/tailscaled ] && cp /usr/bin/tailscaled "$BACKUP_DIR/tailscaled" 2>/dev/null || true
-            [ -f /etc/init.d/tailscale ] && cp /etc/init.d/tailscale "$BACKUP_DIR/tailscale.init" 2>/dev/null || true
-
-            echo "Stopping Tailscale service for upgrade..."
-            /etc/init.d/tailscale stop 2>/dev/null || true
-            sleep 2
-        fi
-
-        # Rollback helper
-        do_rollback() {
-            [ $is_upgrade -eq 1 ] && [ -d "$BACKUP_DIR" ] && {
-                echo "Restoring backup..." >&2
-                [ -f "$BACKUP_DIR/tailscale" ] && cp "$BACKUP_DIR/tailscale" /usr/bin/tailscale 2>/dev/null || true
-                [ -f "$BACKUP_DIR/tailscaled" ] && cp "$BACKUP_DIR/tailscaled" /usr/bin/tailscaled 2>/dev/null || true
-                [ -f "$BACKUP_DIR/tailscale.init" ] && cp "$BACKUP_DIR/tailscale.init" /etc/init.d/tailscale 2>/dev/null || true
-                /etc/init.d/tailscale start 2>/dev/null || true
-            }
-        }
-
-        echo "Installing Tailscale..."
-        if ! tar x -zvC / -f "$DOWNLOAD_FILE"; then
-            echo "Error: Failed to extract" >&2; do_rollback; exit 1
-        fi
-
-        if [ ! -f /usr/bin/tailscale ] || [ ! -f /usr/bin/tailscaled ]; then
-            echo "Error: Binaries not found" >&2; do_rollback; exit 1
-        fi
-
-        rm -f "$DOWNLOAD_FILE" && DOWNLOAD_FILE=""
-
-        if [ $is_upgrade -eq 1 ] && [ -d "$BACKUP_DIR" ]; then
-            rm -rf "$BACKUP_DIR"
-            BACKUP_DIR=""
-        fi
-    else
-        echo "Skipping download: binaries already up to date."
-    fi
-
-    local up_args
-    up_args=$(build_tailscale_up_args "$login_server" "$advertise_route")
-
-    if [ $is_upgrade -eq 1 ]; then
-        /etc/init.d/tailscale start
-        echo "Reapplying configuration..."
-        if ! tailscale up $up_args; then
-            echo "Error: Authentication failed" >&2
-            do_rollback
-            exit 1
-        fi
-        echo "Upgrade complete!"
-    else
-        /etc/init.d/tailscale start
-        echo "Authenticating... (visit the URL in your browser)"
-        if [ -n "$advertise_route" ]; then
-            echo "Advertising route: $advertise_route"
-        fi
-        tailscale up $up_args || { echo "Error: Authentication failed" >&2; exit 1; }
-
-        /etc/init.d/tailscale enable
-        ls /etc/rc.d/S*tailscale* >/dev/null 2>&1 || { echo "Error: Autostart failed" >&2; exit 1; }
-
-        configure_network
-        configure_firewall
-        /etc/init.d/network reload; /etc/init.d/firewall reload
-
-        echo "Installation complete!"
-    fi
+verify_archive() {
+    local digest="$1" file="$2" actual
+    case "$digest" in
+        sha256:*) digest=${digest#sha256:} ;;
+        *) echo "Missing SHA-256 digest in release metadata" >&2; return 1 ;;
+    esac
+    actual=$(sha256sum "$file") || return 1
+    [ "${actual%% *}" = "$digest" ] || {
+        echo "Release SHA-256 mismatch" >&2
+        return 1
+    }
 }
 
-# Run the installation
+download_release() {
+    local arch="$1" current_version="$2" version url digest
+    RELEASE_INFO_FILE="$WORK/release.json"
+    curl -fsSL --retry 3 --connect-timeout 15 \
+        -H "Accept: application/vnd.github.v3+json" \
+        -o "$RELEASE_INFO_FILE" https://api.github.com/repos/snarknn/openwrt-smaller-tailscale/releases/latest
+    version=$(json_query '@.tag_name')
+    version=$(normalize_version "$version")
+    [ -n "$version" ] || { echo "Missing release version" >&2; return 1; }
+    echo "Latest version: $version"
+    if [ "$current_version" = "$version" ] && [ -x "$BIN" ] && [ -x "$INIT" ] &&
+        [ "$(readlink /usr/bin/tailscale)" = tailscale.combined ] &&
+        [ "$(readlink /usr/bin/tailscaled)" = tailscale.combined ]; then
+        echo "Latest version already installed."
+        return 0
+    fi
+
+    find_asset_by_name "tailscale_${version}_${arch}.tar.gz" || {
+        echo "No exact release asset for $arch" >&2
+        return 1
+    }
+    url=$(json_query "@.assets[$ASSET_INDEX].browser_download_url")
+    digest=$(json_query "@.assets[$ASSET_INDEX].digest") || return 1
+    curl -fsSL --retry 3 --connect-timeout 15 -o "$WORK/release.tar.gz" "$url"
+    verify_archive "$digest" "$WORK/release.tar.gz"
+    mkdir "$WORK/staging"
+    tar -xzf "$WORK/release.tar.gz" -C "$WORK/staging"
+    [ -x "$WORK/staging$BIN" ] && [ -x "$WORK/staging$INIT" ] &&
+        [ "$(readlink "$WORK/staging/usr/bin/tailscale")" = tailscale.combined ] &&
+        [ "$(readlink "$WORK/staging/usr/bin/tailscaled")" = tailscale.combined ] || {
+            echo "Invalid archive layout" >&2
+            return 1
+        }
+}
+
+wait_for_daemon() {
+    local i=0
+    while [ "$i" -lt 15 ]; do
+        if tailscale debug prefs >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    echo "Tailscale did not respond" >&2
+    return 1
+}
+
+wait_for_running() {
+    local i=0
+    while [ "$i" -lt 30 ]; do
+        if [ "$(tailscale status --json 2>/dev/null | jsonfilter -e '@.BackendState')" = Running ] &&
+            tailscale ip -4 2>/dev/null | grep -q .; then
+            return 0
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    echo "Tailscale did not reach Running with an IPv4 address" >&2
+    return 1
+}
+
+main() {
+    local arch current_version="" existing=0 login_server path
+    login_server="${TAILSCALE_LOGIN_SERVER:-}"
+    arch=$(get_arch)
+    [ "$arch" != unknown ] || { echo "Unsupported architecture" >&2; exit 1; }
+    WORK=$(mktemp -d /tmp/smaller-tailscale.XXXXXX)
+    if pkg_is_installed tailscale || pkg_is_installed tailscaled; then
+        echo "Refusing to overwrite package-managed Tailscale" >&2
+        exit 1
+    fi
+    if [ -s "$STATE" ]; then
+        existing=1
+    fi
+    if [ -x /usr/bin/tailscale ]; then
+        current_version=$(/usr/bin/tailscale version | head -n1)
+        current_version=$(normalize_version "$current_version")
+    fi
+    install_dependencies
+    download_release "$arch" "$current_version"
+
+    if [ -d "$WORK/staging" ]; then
+        if [ -x "$INIT" ] && [ -x /usr/bin/tailscaled ]; then
+            # Preserve the actual combined executable, links and identity until validation.
+            set -- etc/init.d/tailscale
+            for path in "$BIN" /usr/bin/tailscale /usr/bin/tailscaled "$STATE" "$KEEP_FILE"; do
+                if [ -e "$path" ] || [ -L "$path" ]; then
+                    set -- "$@" "${path#/}"
+                fi
+            done
+            tar -czf "$WORK/previous.tar.gz" -C / "$@"
+            ROLLBACK=1
+            "$INIT" stop
+        fi
+        for path in "$BIN" /usr/bin/tailscale /usr/bin/tailscaled "$INIT"; do
+            cp -a "$WORK/staging$path" "$WORK/replacement"
+            mv -f "$WORK/replacement" "$path"
+        done
+        "$INIT" start
+    elif ! "$INIT" running >/dev/null 2>&1; then
+        "$INIT" start
+    fi
+    wait_for_daemon
+
+    # Existing state already holds the Headscale URL and non-default preferences.
+    # Never reset them by running a fresh 'up' after a firmware upgrade.
+    if [ "$existing" = 0 ] || [ -n "$login_server" ]; then
+        set -- --accept-dns=false --netfilter-mode=off
+        if [ -n "$login_server" ]; then set -- "$@" "--login-server=$login_server"; fi
+        tailscale up "$@"
+    fi
+    wait_for_running
+    "$INIT" enable
+    if ! uci -q get network.tailscale >/dev/null || ! tailscale_zone_exists ||
+       ! forwarding_rule_exists tailscale lan || ! forwarding_rule_exists lan tailscale; then
+        configure_network
+        configure_firewall
+        /etc/init.d/network reload
+        /etc/init.d/firewall reload
+    fi
+    if [ "$PRESERVE" = 1 ]; then enable_keep; else rm -f "$KEEP_FILE"; fi
+    ROLLBACK=0
+    echo "Installation complete!"
+}
+
 main

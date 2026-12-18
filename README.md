@@ -1,7 +1,7 @@
 ## OpenWRT Smaller Tailscale
 
 > [!WARNING]
-> This script generates binaries automatically and does not come with any warranty. As of the time of writing, `Tailscale v1.84.2` works fine on `Xiaomi Mi Router 4A Gigabit Edition` (≈8512 KiB storage) running `OpenWrt 22.03.2 r19803-9a599fee93`. Proceed with caution and use this software at your own risk.
+> This script generates binaries automatically and does not come with any warranty. As of the time of writing, `Tailscale v1.84.2` works fine on `Xiaomi Mi Router 4A Gigabit Edition` (в‰€8512 KiB storage) running `OpenWrt 22.03.2 r19803-9a599fee93`. Proceed with caution and use this software at your own risk.
 
 > [!NOTE]
 > This project is not affiliated with Tailscale. Use at your own risk.
@@ -39,27 +39,65 @@ This script will automatically:
 
 Follow the prompts in the script to complete authentication.
 
-### Environment Variables
+### Keeping Tailscale across OpenWrt upgrades
 
-You can customize the installation by setting environment variables:
-
-- **`TAILSCALE_ADVERTISE_ROUTE`** - Specify CIDR route(s) to advertise to your Tailnet (e.g., `192.168.1.0/24`). Multiple routes can be comma-separated (e.g., `192.168.1.0/24,10.0.0.0/24`). If not set, no routes will be advertised.
-- **`TAILSCALE_LOGIN_SERVER`** - Custom control server URL (e.g., `https://headscale.example.com`). If not set during upgrades, the installer tries to reuse the current control server from the existing Tailscale prefs.
-
-**Examples:**
+The installer enables preservation by default, even when the installed version is current.
+For an existing installation, run the following from the directory containing this script.
+These commands work offline and leave the daemon running.
 
 ```sh
-# Install with route advertising
-TAILSCALE_ADVERTISE_ROUTE="192.168.1.0/24" sh <(curl -fsSL https://raw.githubusercontent.com/snarknn/openwrt-smaller-tailscale/main/install.sh)
+sh install.sh --enable-sysupgrade
+sh install.sh --check-sysupgrade
+```
 
-# Install with multiple routes
-TAILSCALE_ADVERTISE_ROUTE="192.168.1.0/24,10.0.0.0/24" sh <(curl -fsSL https://raw.githubusercontent.com/snarknn/openwrt-smaller-tailscale/main/install.sh)
+The installer creates `/lib/upgrade/keep.d/openwrt-smaller-tailscale`. It includes itself,
+the combined executable, both command links, the init script and boot links,
+`/etc/config/tailscaled.state` and files in `/etc/tailscale`.
+Keep settings enabled during sysupgrade. Treat backups as secrets because they contain node keys.
+Allow room in RAM and the new overlay for the binary and settings. Check the actual backup
+size on your device. Only reuse the binary on compatible firmware for the same architecture.
 
-# Install with a custom login server (headscale)
-TAILSCALE_LOGIN_SERVER="https://headscale.example.com" sh <(curl -fsSL https://raw.githubusercontent.com/snarknn/openwrt-smaller-tailscale/main/install.sh)
+The local check inspects the current installation and `sysupgrade -l`. Once you have
+a target image manifest from owut, check its package list too.
 
-# Install without route advertising (default)
-sh <(curl -fsSL https://raw.githubusercontent.com/snarknn/openwrt-smaller-tailscale/main/install.sh)
+```sh
+sh install.sh --check-sysupgrade firmware-manifest.json
+```
+
+The installer tries to install `kmod-tun` for the running kernel. The backup skips
+the old kernel module because it may be incompatible with the new kernel.
+When building with Attended Sysupgrade, include `kmod-tun` in the package list.
+Without TUN support, the router may boot with working WAN but lose Tailscale access.
+Run the manifest check manually before flashing. Neither LuCI nor owut invokes it automatically.
+
+The target must include its own matching `kmod-tun` and must omit the conflicting
+`tailscale` and `tailscaled` packages. The check expects an owut JSON response with a
+`manifest` object. It cannot verify free space or prove connectivity after reboot.
+Resolve any errors before flashing.
+
+Run `sh install.sh --disable-sysupgrade` to remove only this project's keep list.
+A normal installation recreates it. Use `sh install.sh --no-preserve` to install or
+update and remove the list. OpenWrt may still preserve files under other backup rules.
+
+### Updating the client
+
+Downloads must match the SHA-256 digest in GitHub release metadata.
+When replacing an existing working installation, the script keeps a temporary copy
+for rollback until validation finishes. This does not undo package or UCI changes
+or recover from a power loss. Validation requires a running client with a Tailscale IPv4 address.
+
+With saved state and no explicit overrides, the installer skips `tailscale up` to
+retain the current Headscale server and preferences, even after binary loss.
+
+Run offline tests on Linux with `python3 -B -m unittest discover -s tests -v`.
+
+### Custom login server
+
+For initial enrollment with Headscale, set `TAILSCALE_LOGIN_SERVER` when running
+the downloaded installer. Omit it on subsequent updates to keep existing preferences.
+
+```sh
+TAILSCALE_LOGIN_SERVER="https://headscale.example.com" sh install.sh
 ```
 
 ---
@@ -92,7 +130,7 @@ sh <(curl -fsSL https://raw.githubusercontent.com/snarknn/openwrt-smaller-tailsc
    ```
 
 2. From your local machine, download the appropriate tarball from
-   [Releases](https://github.com/snarknn/openwrt-smaller-tailscale/releases), then copy it to the router’s `/tmp` folder with a simple name:
+   [Releases](https://github.com/snarknn/openwrt-smaller-tailscale/releases), then copy it to the routerвЂ™s `/tmp` folder with a simple name:
 
    ```sh
    scp -O tailscale_<version>_<arch>.tar.gz root@192.168.1.1:/tmp/tailscale.tar.gz
@@ -126,12 +164,12 @@ sh <(curl -fsSL https://raw.githubusercontent.com/snarknn/openwrt-smaller-tailsc
 
 To finish the integration, do the following in the **LuCI web interface**:
 
-1. **Network → Interfaces → Add New Interface**
+1. **Network в†’ Interfaces в†’ Add New Interface**
     * Name: `tailscale`
     * Protocol: `Unmanaged`
     * Interface: `tailscale0`
 
-2. **Network → Firewall → Zones → Add**
+2. **Network в†’ Firewall в†’ Zones в†’ Add**
     * Name: `tailscale`
     * Input: `ACCEPT` (default)
     * Output: `ACCEPT` (default)
@@ -145,3 +183,21 @@ To finish the integration, do the following in the **LuCI web interface**:
 
 
 Source: [OpenWRT Tailscale Wiki](https://openwrt.org/docs/guide-user/services/vpn/tailscale/start#initial_setup)
+
+## Optional route advertising after installation
+
+The installer ignores the former `TAILSCALE_ADVERTISE_ROUTE` variable. If you used it
+in automation, run `tailscale set` after enrollment. Skip this step to keep existing routes.
+Supply the complete list of subnets you want to advertise, replacing the example ranges.
+
+```sh
+tailscale set --advertise-routes=192.168.77.0/24,10.0.0.0/24
+```
+
+To advertise the router as an exit node, run this separately.
+
+```sh
+tailscale set --advertise-exit-node
+```
+
+Check IP forwarding and approve the advertised routes on the control server if required.

@@ -1,0 +1,16 @@
+name: Installer tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sh -n install.sh
+      - run: python3 -B -m unittest discover -s tests -v
