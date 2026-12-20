@@ -1,11 +1,14 @@
-## OpenWRT Smaller Tailscale
+# OpenWrt Smaller Tailscale
+
+This project provides compact Tailscale builds for OpenWrt. The client and daemon
+share a single executable to save space on the router.
 
 > [!WARNING]
-> This script generates binaries automatically and does not come with any warranty. As of the time of writing, `Tailscale v1.84.2` works fine on `Xiaomi Mi Router 4A Gigabit Edition` (в‰€8512 KiB storage) running `OpenWrt 22.03.2 r19803-9a599fee93`. Proceed with caution and use this software at your own risk.
+> Check that the build matches your router's architecture and that you have enough
+> free space before installing. These builds come without warranty.
 
 > [!NOTE]
-> This project is not affiliated with Tailscale. Use at your own risk.
-
+> This project is not affiliated with Tailscale.
 
 ## Installation
 
@@ -34,7 +37,7 @@ sh <(curl -fsSL https://raw.githubusercontent.com/snarknn/openwrt-smaller-tailsc
 This script will automatically:
 - Download the latest compatible Tailscale build
 - Install required dependencies
-- Set up the network and firewall
+- Create the Tailscale interface and firewall zone if missing, and enable forwarding in both directions between Tailscale and LAN
 - Start and enable Tailscale
 
 Follow the prompts in the script to complete authentication.
@@ -130,7 +133,7 @@ TAILSCALE_LOGIN_SERVER="https://headscale.example.com" sh install.sh
    ```
 
 2. From your local machine, download the appropriate tarball from
-   [Releases](https://github.com/snarknn/openwrt-smaller-tailscale/releases), then copy it to the routerвЂ™s `/tmp` folder with a simple name:
+   [Releases](https://github.com/snarknn/openwrt-smaller-tailscale/releases), then copy it to `/tmp` on the router.
 
    ```sh
    scp -O tailscale_<version>_<arch>.tar.gz root@192.168.1.1:/tmp/tailscale.tar.gz
@@ -159,30 +162,33 @@ TAILSCALE_LOGIN_SERVER="https://headscale.example.com" sh install.sh
    ls /etc/rc.d/S*tailscale*  # should show an entry
    ```
 
+#### Configure the interface and firewall in LuCI
 
-## Final Setup (Required via LuCI)
+Skip this section if you used the quick installer. For a manual installation,
+follow these steps to reproduce the installer's default network settings.
 
-To finish the integration, do the following in the **LuCI web interface**:
+1. Open **Network > Interfaces > Add new interface**. Name the interface
+   `tailscale`, choose **Unmanaged** as the protocol and select `tailscale0`
+   as the device. Save the interface.
 
-1. **Network в†’ Interfaces в†’ Add New Interface**
-    * Name: `tailscale`
-    * Protocol: `Unmanaged`
-    * Interface: `tailscale0`
+2. Open **Network > Firewall > Zones** and click **Add**. Use these settings.
 
-2. **Network в†’ Firewall в†’ Zones в†’ Add**
-    * Name: `tailscale`
-    * Input: `ACCEPT` (default)
-    * Output: `ACCEPT` (default)
-    * Forward: `ACCEPT`
-    * Masquerading: `on`
-    * MSS Clamping: `on`
-    * Covered networks: `tailscale`
-    * Add forwardings:
-      * Allow forward to destination zones: Select your `LAN` (and/or other internal zones or `WAN` if you plan on using this device as an exit node)
-      *  Allow forward from source zones: Select your `LAN` (and/or other internal zones or leave it blank if you do not want to route `LAN` traffic to other tailscale hosts)
+   | Setting | Value |
+   | --- | --- |
+   | Name | `tailscale` |
+   | Covered networks | `tailscale` |
+   | Input, Output, Forward | `ACCEPT` |
+   | Masquerading | Enabled |
+   | MSS clamping | Enabled |
+   | Allow forward to destination zones | `lan` |
+   | Allow forward from source zones | `lan` |
 
+3. Review the forwarding rules and click **Save & Apply**. Leave the source zones
+   empty if LAN devices should not initiate connections to Tailscale devices.
+   For an exit node, also allow forwarding from `tailscale` to `wan`.
 
-Source: [OpenWRT Tailscale Wiki](https://openwrt.org/docs/guide-user/services/vpn/tailscale/start#initial_setup)
+See the [OpenWrt Tailscale guide](https://openwrt.org/docs/guide-user/services/vpn/tailscale/start#initial_setup)
+for more details.
 
 ## Optional route advertising after installation
 
