@@ -50,6 +50,15 @@ while read -r f; do find "$f" ! -name "${OMIT:-none}" ! -type d; done < lib/upgr
 """)
         self.mock("uname", "echo aarch64")
         self.mock("sleep", "exit 0")
+        self.mock("ip", """
+test "$*" = "-4 addr show dev tailscale0" || exit 1
+case "$IP_MODE" in
+ missing) exit 0 ;;
+ wrong) echo "    inet 100.64.0.140/32 scope global tailscale0"; exit 0 ;;
+ recover) grep -qx restart service.log || exit 0 ;;
+esac
+echo "    inet 100.64.0.14/32 scope global tailscale0"
+""")
         self.mock("uci", """
 case "$*" in
  "show firewall") printf 'firewall.@zone[0]=zone\\nfirewall.f1=forwarding\\nfirewall.f2=forwarding\\n' ;;
@@ -57,6 +66,9 @@ case "$*" in
  *f1.src|*f2.dest) echo tailscale ;;
  *f2.src|*f1.dest) echo lan ;;
  *get*network.tailscale) echo interface ;;
+ *get*network.tailscale.proto) echo "${PROTO:-none}" ;;
+ *get*network.tailscale.device) echo tailscale0 ;;
+ "set network.tailscale.proto=none"|"commit network") echo "$*" >> uci.log ;;
  *) echo "$*" >> uci.log; exit 1 ;;
 esac
 """)
@@ -134,6 +146,66 @@ for i, arg in enumerate(args):
         self.invoke(TAILSCALE_ADVERTISE_ROUTE="10.0.0.0/24")
         self.assertFalse((self.root / "up.log").exists())
         self.assertEqual((self.root / "etc/config/tailscaled.state").read_text(), saved)
+
+    def test_fresh_install_configures_network_before_start(self):
+        self.mock("uci", 'echo "$*" >> uci.log; case "$*" in *get*) exit 1 ;; esac')
+        for service in ("network", "firewall"):
+            self.write("etc/init.d/" + service, f'echo "{service} $1" >> service.log', True)
+        self.write("usr/bin/tailscale.combined", """
+case "$1" in
+ status) echo '{"BackendState":"Running"}' ;;
+ ip) echo 100.64.0.14 ;;
+ up) echo up >> service.log; echo registered > etc/config/tailscaled.state ;;
+esac
+""", True)
+        subprocess.run(["tar", "-czf", "asset.tgz", "usr/bin", "etc/init.d/tailscale"],
+                       cwd=self.root, check=True)
+        for path in (self.root / "usr/bin").iterdir():
+            path.unlink()
+        for name in ("etc/config/tailscaled.state", "etc/init.d/tailscale"):
+            (self.root / name).unlink()
+        digest = hashlib.sha256((self.root / "asset.tgz").read_bytes()).hexdigest()
+        self.release("2.0", "sha256:" + digest)
+        self.invoke()
+        self.assertIn("set network.tailscale.proto=none", (self.root / "uci.log").read_text())
+        self.assertEqual((self.root / "service.log").read_text().splitlines(),
+                         ["network reload", "firewall reload", "start", "up", "enable"])
+
+    def test_legacy_protocol_migrates_without_reload(self):
+        self.release()
+        self.invoke(PROTO="unmanaged")
+        self.assertEqual((self.root / "uci.log").read_text().splitlines(),
+                         ["set network.tailscale.proto=none", "commit network"])
+        self.assertNotIn("restart", (self.root / "service.log").read_text())
+
+    def test_custom_protocol_untouched(self):
+        self.release()
+        self.invoke(PROTO="static")
+        self.assertFalse((self.root / "uci.log").exists())
+
+    def test_running_without_kernel_address_recovers_once(self):
+        self.release()
+        self.invoke(IP_MODE="recover")
+        self.assertEqual((self.root / "service.log").read_text().splitlines(),
+                         ["running", "restart", "enable"])
+        self.assertFalse((self.root / "up.log").exists())
+
+    def test_pending_login_does_not_restart(self):
+        self.release()
+        binary = self.root / "usr/bin/tailscale.combined"
+        binary.write_text(binary.read_text().replace("Running", "NeedsLogin"))
+        self.invoke(ok=False)
+        self.assertEqual((self.root / "service.log").read_text().splitlines(), ["running"])
+
+    def test_persistent_mismatch_fails_after_one_restart(self):
+        self.release()
+        for mode in ("missing", "wrong"):
+            with self.subTest(mode=mode):
+                self.invoke(IP_MODE=mode, ok=False)
+                log = self.root / "service.log"
+                self.assertEqual(log.read_text().splitlines(), ["running", "restart"])
+                log.unlink()
+                self.assertFalse(self.keep.exists())
 
     def test_asset_checks_before_stop(self):
         self.write("asset.tgz", "broken")

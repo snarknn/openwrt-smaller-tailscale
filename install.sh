@@ -251,12 +251,22 @@ install_dependencies() {
 }
 
 configure_network() {
-    uci show network.tailscale >/dev/null 2>&1 && echo "Network interface exists, skipping" && return
+    if uci -q get network.tailscale >/dev/null; then
+        # Older installers wrote the LuCI label instead of the UCI protocol.
+        # netifd already treats it as none. Avoid bouncing a live interface.
+        if [ "$(uci -q get network.tailscale.proto)" = unmanaged ] &&
+           [ "$(uci -q get network.tailscale.device)" = tailscale0 ]; then
+            uci set network.tailscale.proto=none
+            uci commit network
+        fi
+        return 0
+    fi
     echo "Configuring network..."
     uci set network.tailscale=interface
-    uci set network.tailscale.proto='unmanaged'
-    uci set network.tailscale.device='tailscale0'
+    uci set network.tailscale.proto=none
+    uci set network.tailscale.device=tailscale0
     uci commit network
+    /etc/init.d/network reload
 }
 
 forwarding_rule_exists() {
@@ -355,18 +365,49 @@ wait_for_daemon() {
     return 1
 }
 
+# The daemon can retain its assigned IP after netifd removes it from the TUN.
 wait_for_running() {
-    local i=0
+    local i=0 addr="" stable=0
     while [ "$i" -lt 30 ]; do
-        if [ "$(tailscale status --json 2>/dev/null | jsonfilter -e '@.BackendState')" = Running ] &&
-            tailscale ip -4 2>/dev/null | grep -q .; then
-            return 0
+        addr=""
+        if [ "$(tailscale status --json 2>/dev/null | jsonfilter -e '@.BackendState')" = Running ]; then
+            addr=$(tailscale ip -4 2>/dev/null | head -n1)
         fi
-        sleep 1
+        if [ -n "$addr" ] && ip -4 addr show dev tailscale0 2>/dev/null |
+            awk -v want="$addr" '$1 == "inet" { split($2, a, "/"); if (a[1] == want) found=1 } END { exit !found }'; then
+            stable=$((stable + 1))
+            if [ "$stable" -ge 3 ]; then return 0; fi
+        else
+            stable=0
+        fi
         i=$((i + 1))
+        if [ "$i" -lt 30 ]; then sleep 1; fi
     done
-    echo "Tailscale did not reach Running with an IPv4 address" >&2
-    return 1
+    if [ -z "$addr" ]; then
+        echo "Tailscale did not reach Running with an assigned IPv4 address" >&2
+        return 1
+    fi
+    if [ "$stable" -gt 0 ]; then
+        echo "IPv4 appeared too late to confirm stability" >&2
+        return 1
+    fi
+    echo "Expected IPv4 $addr did not stabilize on tailscale0" >&2
+    return 2
+}
+
+verify_connection() {
+    # Retry only a daemon/kernel mismatch, never a pending login.
+    local result=0
+    wait_for_running || result=$?
+    case "$result" in
+        0) return 0 ;;
+        2) ;; # Running, but the assigned IPv4 is missing on tailscale0.
+        *) return "$result" ;;
+    esac
+    echo "Restarting Tailscale once to restore the interface address" >&2
+    "$INIT" restart
+    wait_for_daemon
+    wait_for_running
 }
 
 main() {
@@ -406,8 +447,16 @@ main() {
             cp -a "$WORK/staging$path" "$WORK/replacement"
             mv -f "$WORK/replacement" "$path"
         done
-        "$INIT" start
-    elif ! "$INIT" running >/dev/null 2>&1; then
+    fi
+
+    # Finish netifd setup before tailscaled assigns addresses and routes.
+    configure_network
+    if ! tailscale_zone_exists || ! forwarding_rule_exists tailscale lan ||
+       ! forwarding_rule_exists lan tailscale; then
+        configure_firewall
+        /etc/init.d/firewall reload
+    fi
+    if [ -d "$WORK/staging" ] || ! "$INIT" running >/dev/null 2>&1; then
         "$INIT" start
     fi
     wait_for_daemon
@@ -419,15 +468,8 @@ main() {
         if [ -n "$login_server" ]; then set -- "$@" "--login-server=$login_server"; fi
         tailscale up "$@"
     fi
-    wait_for_running
+    verify_connection
     "$INIT" enable
-    if ! uci -q get network.tailscale >/dev/null || ! tailscale_zone_exists ||
-       ! forwarding_rule_exists tailscale lan || ! forwarding_rule_exists lan tailscale; then
-        configure_network
-        configure_firewall
-        /etc/init.d/network reload
-        /etc/init.d/firewall reload
-    fi
     if [ "$PRESERVE" = 1 ]; then enable_keep; else rm -f "$KEEP_FILE"; fi
     ROLLBACK=0
     echo "Installation complete!"
