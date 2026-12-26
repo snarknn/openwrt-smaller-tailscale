@@ -37,7 +37,7 @@ sh <(curl -fsSL https://raw.githubusercontent.com/snarknn/openwrt-smaller-tailsc
 This script will automatically:
 - Download the latest compatible Tailscale build
 - Install required dependencies
-- Create the Tailscale interface and firewall zone if missing, and enable forwarding in both directions between Tailscale and LAN
+- Create the Tailscale interface and firewall zone if missing, enable forwarding between Tailscale and LAN in both directions, and allow Tailscale to forward traffic to WAN
 - Start and enable Tailscale
 
 Follow the prompts in the script to complete authentication.
@@ -180,12 +180,12 @@ follow these steps to reproduce the installer's default network settings.
    | Input, Output, Forward | `ACCEPT` |
    | Masquerading | Enabled |
    | MSS clamping | Enabled |
-   | Allow forward to destination zones | `lan` |
+   | Allow forward to destination zones | `lan`, `wan` |
    | Allow forward from source zones | `lan` |
 
 3. Review the forwarding rules and click **Save & Apply**. Leave the source zones
    empty if LAN devices should not initiate connections to Tailscale devices.
-   For an exit node, also allow forwarding from `tailscale` to `wan`.
+   The installer enables WAN forwarding by default. Exit node advertising is a separate step.
 
 See the [OpenWrt Tailscale guide](https://openwrt.org/docs/guide-user/services/vpn/tailscale/start#initial_setup)
 for more details.

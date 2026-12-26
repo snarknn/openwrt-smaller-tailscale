@@ -61,9 +61,14 @@ echo "    inet 100.64.0.14/32 scope global tailscale0"
 """)
         self.mock("uci", """
 case "$*" in
- "show firewall") printf 'firewall.@zone[0]=zone\\nfirewall.f1=forwarding\\nfirewall.f2=forwarding\\n' ;;
+ "show firewall")
+    if [ -z "$MISSING_WAN" ] || [ -f committed ]; then echo firewall.f3=forwarding; fi
+    printf 'firewall.@zone[0]=zone\\nfirewall.f1=forwarding\\nfirewall.f2=forwarding\\n' ;;
  *zone*name) echo tailscale ;;
- *f1.src|*f2.dest) echo tailscale ;;
+ *f3.dest) echo wan ;;
+ "commit firewall") touch committed ;;
+ "add firewall forwarding"|"set firewall."*) echo "$*" >> uci.log ;;
+ *f3.src|*f1.src|*f2.dest) echo tailscale ;;
  *f2.src|*f1.dest) echo lan ;;
  *get*network.tailscale) echo interface ;;
  *get*network.tailscale.proto) echo "${PROTO:-none}" ;;
@@ -139,6 +144,19 @@ for i, arg in enumerate(args):
         self.assertFalse((self.root / "uci.log").exists())
         self.assertFalse((self.root / "up.log").exists())
 
+    def test_add_missing_wan_forwarding_once(self):
+        self.release()
+        self.write("etc/init.d/firewall", 'echo "$1" >> firewall.log', True)
+        self.invoke(MISSING_WAN="1")
+        self.invoke(MISSING_WAN="1")
+        self.assertEqual((self.root / "uci.log").read_text().splitlines(), [
+            "add firewall forwarding",
+            "set firewall.@forwarding[-1].src=tailscale",
+            "set firewall.@forwarding[-1].dest=wan",
+            "set firewall.@forwarding[-1].name=tailscale_tailscale_to_wan"])
+        self.assertEqual((self.root / "firewall.log").read_text().splitlines(), ["reload"])
+        self.assertFalse((self.root / "up.log").exists())
+
     def test_legacy_variable_leaves_saved_routes_unchanged(self):
         self.release()
         saved = '{"AdvertiseRoutes":["192.168.77.0/24"]}'
@@ -167,6 +185,7 @@ esac
         digest = hashlib.sha256((self.root / "asset.tgz").read_bytes()).hexdigest()
         self.release("2.0", "sha256:" + digest)
         self.invoke()
+        self.assertIn("set firewall.@forwarding[-1].dest=wan", (self.root / "uci.log").read_text())
         self.assertIn("set network.tailscale.proto=none", (self.root / "uci.log").read_text())
         self.assertEqual((self.root / "service.log").read_text().splitlines(),
                          ["network reload", "firewall reload", "start", "up", "enable"])

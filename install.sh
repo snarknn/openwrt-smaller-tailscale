@@ -300,6 +300,7 @@ configure_firewall() {
         uci add_list firewall.@zone[-1].network='tailscale'
     fi
     add_forwarding 'tailscale' 'lan'
+    add_forwarding 'tailscale' 'wan'
     add_forwarding 'lan' 'tailscale'
     uci commit firewall
 }
@@ -452,7 +453,7 @@ main() {
     # Finish netifd setup before tailscaled assigns addresses and routes.
     configure_network
     if ! tailscale_zone_exists || ! forwarding_rule_exists tailscale lan ||
-       ! forwarding_rule_exists lan tailscale; then
+       ! forwarding_rule_exists tailscale wan || ! forwarding_rule_exists lan tailscale; then
         configure_firewall
         /etc/init.d/firewall reload
     fi
